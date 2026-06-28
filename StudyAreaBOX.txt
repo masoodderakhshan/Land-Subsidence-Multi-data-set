@@ -1,0 +1,95 @@
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import contextily as ctx
+
+# Study areas (colours used for borders and labels)
+study_areas = [
+    {"name": "Urmia", "lat": [37.0002, 38.5002], "lon": [44.5002, 46.5002], "color": "#E41A1C"},
+    {"name": "Tehran", "lat": [35.0002, 36.0002], "lon": [50.5002, 51.7502], "color": "#377EB8"},
+    {"name": "Marvdasht", "lat": [29.5001, 30.5001], "lon": [52.0002, 53.5002], "color": "#4DAF4A"},
+    {"name": "Lenjanat", "lat": [32.0, 32.5], "lon": [51.5, 52.0], "color": "#984EA3"},
+    {"name": "Semnan", "lat": [35.2502, 35.7502], "lon": [53.0002, 53.7502], "color": "#FF7F00"},
+]
+
+plt.rcParams['font.family'] = 'DejaVu Serif'
+
+# Create figure with 2 rows, 3 columns (5 panels used, last empty)
+fig, axes = plt.subplots(nrows=2, ncols=3,
+                         figsize=(14, 8),
+                         subplot_kw={'projection': ccrs.PlateCarree()})
+
+# Flatten axes for easy iteration
+axes = axes.flatten()
+
+for i, ax in enumerate(axes):
+    if i >= len(study_areas):
+        ax.remove()
+        continue
+
+    area = study_areas[i]
+
+    lon_min, lon_max = area["lon"]
+    lat_min, lat_max = area["lat"]
+    pad = 0.5
+    ax.set_extent([lon_min - pad, lon_max + pad,
+                   lat_min - pad, lat_max + pad],
+                  crs=ccrs.PlateCarree())
+
+    # Terrain basemap (shows mountains & jungles)
+    ctx.add_basemap(ax, crs=ccrs.PlateCarree(),
+                    source=ctx.providers.Esri.WorldTopoMap,
+                    attribution=False)
+
+    # Country borders and coastlines
+    ax.add_feature(cfeature.BORDERS, linestyle='-', edgecolor='gray', linewidth=0.2)
+    ax.add_feature(cfeature.COASTLINE, linewidth=0.2)
+
+    # ---------- MODIFIED SECTION ----------
+    # Draw only the outline of the rectangle (no fill), with a thick border
+    rect = plt.Rectangle((lon_min, lat_min),
+                         lon_max - lon_min,
+                         lat_max - lat_min,
+                         facecolor='none',          # transparent fill
+                         edgecolor=area["color"],   # use area colour for border
+                         linewidth=1,               # thicker border
+                         transform=ccrs.PlateCarree())
+    ax.add_patch(rect)
+
+    # Place the name **under** the rectangle (centred, just below the bottom edge)
+    centre_lon = (lon_min + lon_max) / 2
+    # Offset below the rectangle; adjust the offset (here 0.25 degrees) if needed
+    label_lat = lat_min - 0.05
+    ax.text(centre_lon, label_lat, area["name"],
+            transform=ccrs.PlateCarree(),
+            fontsize=12, weight='bold',
+            color=area["color"],          # match border colour
+            ha='center', va='top',        # anchor at top of text so it sits below the box
+            bbox=dict(boxstyle="round,pad=0.2",
+                      facecolor='white', edgecolor='none', alpha=0.7))
+    # --------------------------------------
+
+    # Gridlines with coordinates (left and bottom labels only)
+    gl = ax.gridlines(draw_labels=True, linestyle='--', alpha=0.4, color='gray')
+    gl.top_labels = False
+    gl.right_labels = False
+    gl.left_labels = True
+    gl.bottom_labels = True
+    gl.xlabel_style = {'size': 9, 'color': 'black'}
+    gl.ylabel_style = {'size': 9, 'color': 'black'}
+
+# Overall title
+fig.suptitle("Study Areas in Iran – Local Topography", fontsize=16, y=0.98)
+
+plt.tight_layout()
+plt.subplots_adjust(top=0.92, hspace=0.2, wspace=0.2)
+
+# Save figure at 400 DPI
+output_file = "Study_Areas_Iran_400dpi.png"
+plt.savefig(output_file,
+            dpi=400,
+            bbox_inches='tight',
+            facecolor='white',
+            pad_inches=0.05)
+
+plt.show()

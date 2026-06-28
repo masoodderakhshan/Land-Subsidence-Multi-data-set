@@ -1,0 +1,107 @@
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import numpy as np
+import matplotlib.patheffects as PathEffects
+
+# --- Study Areas ---
+# Updated with a distinct, colorblind-friendly palette for publications
+study_areas = [
+    {"name": "Urmia", "lat": [37.0002, 38.5002], "lon": [44.5002, 46.5002], "color": "#E41A1C"},     # Red
+    {"name": "Tehran", "lat": [35.0002, 36.0002], "lon": [50.5002, 51.7502], "color": "#377EB8"},    # Blue
+    {"name": "Marvdasht", "lat": [29.5001, 30.5001], "lon": [52.0002, 53.5002], "color": "#4DAF4A"}, # Green
+    {"name": "Lenjanat", "lat": [32.0, 32.5], "lon": [51.5, 52.0], "color": "#984EA3"},              # Purple
+    {"name": "Semnan", "lat": [35.2502, 35.7502], "lon": [53.0002, 53.7502], "color": "#FF7F00"},    # Orange
+]
+
+# --- Global font ---
+# Standardizing to a serif font often preferred in academic journals (e.g., Times New Roman equivalent)
+plt.rcParams['font.family'] = 'DejaVu Serif'
+
+# --- Setup Map ---
+fig = plt.figure(figsize=(8, 8), dpi=600)
+ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+
+# Slightly adjusted extent to frame Iran perfectly
+main_map_extent = [43.5, 55.5, 24.5, 40.5] 
+ax.set_extent(main_map_extent, crs=ccrs.PlateCarree())
+
+# --- Custom Coloring and Features ---
+# Subtle background colors to make the study areas stand out
+ax.add_feature(cfeature.LAND, facecolor='#F5F5F5', zorder=0) 
+ax.add_feature(cfeature.OCEAN, facecolor='#E0F3F8', zorder=0)
+ax.add_feature(cfeature.BORDERS, linewidth=1.2, edgecolor='#333333', zorder=5)
+ax.add_feature(cfeature.COASTLINE, linewidth=1.0, edgecolor='#333333', zorder=5)
+ax.add_feature(cfeature.LAKES, facecolor='#E0F3F8', edgecolor='k', linewidth=0.3, zorder=3)
+ax.add_feature(cfeature.RIVERS, edgecolor='#ABD9E9', linewidth=0.5, zorder=3)
+
+# States made dotted to prevent confusion with national borders
+ax.add_feature(cfeature.STATES, linewidth=0.5, edgecolor='gray', linestyle=':', zorder=4)
+
+# --- Gridlines ---
+gl = ax.gridlines(draw_labels=True, linewidth=0.5, color='gray', alpha=0.5, linestyle='--')
+gl.top_labels = False
+gl.right_labels = False
+gl.xlabel_style = {'size': 10, 'color': '#333333'}
+gl.ylabel_style = {'size': 10, 'color': '#333333'}
+
+# --- Plot Study Areas ---
+for area in study_areas:
+    lat, lon, name, color = area["lat"], area["lon"], area["name"], area["color"]
+
+    # Polygon rectangle
+    lons_poly = [lon[0], lon[1], lon[1], lon[0], lon[0]]
+    lats_poly = [lat[0], lat[0], lat[1], lat[1], lat[0]]
+
+    ax.fill(lons_poly, lats_poly, facecolor=color, edgecolor=color,
+            alpha=0.4, transform=ccrs.PlateCarree(), zorder=8)
+
+    # Marker in center
+    center_lon = (lon[0] + lon[1]) / 2
+    center_lat = (lat[0] + lat[1]) / 2
+    ax.scatter(center_lon, center_lat, marker='s', color=color, s=40, edgecolor='white', linewidth=0.8,
+               transform=ccrs.PlateCarree(), zorder=12)
+
+    # Label (Added white outline path effect for maximum readability against background noise)
+    txt = ax.text(center_lon, lat[0] - 0.25, name,
+                  ha='center', va='top',
+                  fontsize=10, fontweight='bold', color='black',
+                  transform=ccrs.PlateCarree(), zorder=13)
+    txt.set_path_effects([PathEffects.withStroke(linewidth=3, foreground='white')])
+
+# --- Add North Arrow ---
+# A crucial addition for publication-quality maps
+x, y, arrow_length = 0.2, 0.15, 0.08
+ax.annotate('N', xy=(x, y), xytext=(x, y-arrow_length),
+            arrowprops=dict(facecolor='black', width=3, headwidth=10),
+            ha='center', va='center', fontsize=14, fontweight='bold',
+            xycoords=ax.transAxes, zorder=15)
+
+# --- Inset World Map ---
+# Top Right corner placement
+ax_inset = fig.add_axes(
+    [0.68, 0.72, 0.22, 0.22],  # [left, bottom, width, height]
+    projection=ccrs.Orthographic(central_longitude=53, central_latitude=32)
+)
+ax_inset.set_global()
+
+# Inset map features
+ax_inset.add_feature(cfeature.LAND, facecolor='#CCCCCC')
+ax_inset.add_feature(cfeature.OCEAN, facecolor='white')
+ax_inset.add_feature(cfeature.COASTLINE, linewidth=0.3)
+
+# Highlight the main map area on the inset map
+extent_box = main_map_extent
+lons = [extent_box[0], extent_box[1], extent_box[1], extent_box[0], extent_box[0]]
+lats = [extent_box[2], extent_box[2], extent_box[3], extent_box[3], extent_box[2]]
+ax_inset.plot(lons, lats, color='red', linewidth=1.5, transform=ccrs.Geodetic(), zorder=10)
+
+# Add a thin border line around the inset globe
+ax_inset.spines['geo'].set_edgecolor('black')
+ax_inset.spines['geo'].set_linewidth(0.8)
+
+
+# --- Final Touches ---
+# Save the figure securely without cutting off edges
+plt.savefig('iran_study_areas_map_article.png', dpi=600, bbox_inches='tight', pad_inches=0.1)
+plt.show()

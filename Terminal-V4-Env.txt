@@ -1,0 +1,101 @@
+--- Starting Hyperparameter Tuning and Training ---
+Tuning and Training Lasso...
+Tuning and Training ElasticNet...
+Tuning and Training RandomForest...
+Tuning and Training LightGBM...
+Tuning and Training XGBoost...
+Tuning and Training ANN...
+
+
+--- Model Evaluation Summary (Tuned 3-Step Forward Models) ---
+                  R2     RMSE      MAE
+Lasso        -0.6974  63.2774  48.6580
+ElasticNet   -0.6968  63.2658  48.6573
+RandomForest -1.3038  73.7181  58.6141
+LightGBM     -1.1796  71.7046  60.1913
+XGBoost      -1.1826  71.7533  58.2484
+ANN          -1.3440  74.3591  57.1839
+
+Overall Best Model selected for time-series visualization: ElasticNet
+Applying Uncertainty Analysis: 95% Confidence Interval established at ±124.001 mm
+
+
+Calculating SHAP values for LightGBM model...
+
+==================================================
+       SHAP FEATURE IMPORTANCES (LightGBM)        
+==================================================
+                         Feature  Mean_Abs_SHAP
+                             lat      25.724136
+                   lwe_thickness      13.212182
+                             lon      10.491446
+   volumetric_soil_water_layer_4       6.882421
+                     sm_rootzone       4.087196
+                      sm_profile       3.603114
+   volumetric_soil_water_layer_3       3.500456
+          windspeed_lowatmmodlay       1.961608
+   volumetric_soil_water_layer_2       1.419785
+   volumetric_soil_water_layer_1       1.381847
+                  temperature_2m       1.246753
+                     LST_night_K       0.703487
+                   wind_speed_ms       0.555957
+                         ET_mm8d       0.523342
+precipitation_total_surface_flux       0.511791
+                   precipitation       0.388143
+    land_evapotranspiration_flux       0.387827
+        soil_temperature_level_1       0.329713
+                       LST_day_K       0.304574
+                        PET_mm8d       0.291724
+                soil_temp_layer4       0.243896
+        soil_temperature_level_3       0.208498
+                      sm_surface       0.207952
+        soil_temperature_level_4       0.191933
+                        LE_MJm2d       0.176351
+               temp_lowatmmodlay       0.127095
+                soil_temp_layer3       0.103148
+        soil_temperature_level_2       0.051098
+                soil_temp_layer1       0.046603
+                soil_temp_layer2       0.024938
+==================================================
+
+
+Calculating Mutual Information Scores...
+
+==================================================
+            MUTUAL INFORMATION SCORES             
+==================================================
+                         Feature  Mutual_Info_Score
+                             lon           0.436563
+                             lat           0.328788
+   volumetric_soil_water_layer_4           0.322136
+   volumetric_soil_water_layer_3           0.173400
+   volumetric_soil_water_layer_2           0.121969
+                   lwe_thickness           0.109547
+   volumetric_soil_water_layer_1           0.098013
+                      sm_profile           0.078894
+                     sm_rootzone           0.071363
+                      sm_surface           0.051773
+                       LST_day_K           0.050042
+                soil_temp_layer3           0.048069
+                         ET_mm8d           0.042522
+                soil_temp_layer4           0.036781
+                   precipitation           0.035853
+                        LE_MJm2d           0.035071
+        soil_temperature_level_3           0.031815
+                     LST_night_K           0.031700
+                soil_temp_layer2           0.030678
+                        PET_mm8d           0.030276
+                  temperature_2m           0.029165
+          windspeed_lowatmmodlay           0.027768
+               temp_lowatmmodlay           0.021482
+precipitation_total_surface_flux           0.021298
+        soil_temperature_level_1           0.020593
+                   wind_speed_ms           0.017238
+        soil_temperature_level_4           0.014682
+                soil_temp_layer1           0.012869
+    land_evapotranspiration_flux           0.012217
+        soil_temperature_level_2           0.009892
+==================================================
+
+
+All processes completed and plots saved successfully!

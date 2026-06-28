@@ -1,0 +1,136 @@
+import h5py
+import numpy as np
+import pandas as pd
+import os
+import warnings
+
+# Suppress runtime warnings for mean calculations on empty slices
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+
+# --- PATHS ---
+insar_path = r'C:\Users\Hessam\Downloads\000089_028A_05817_131313_filt.hdf5.txt'
+output_csv = r'C:\Users\Hessam\Downloads\Lenjanat_0_1_deg_Bimonthly.csv'
+
+# --- PARAMETERS ---
+REGION_NAME = "Lenjanat"
+LAT_BOUNDS = (32.0, 32.5)
+LON_BOUNDS = (51.5, 52.0)
+GRID_RESOLUTION = 0.1 
+START_DATE = '2015-01-01'
+END_DATE = '2025-12-31'
+# '2ME' represents every 2 months (bimonthly). Use 'SME' for semi-monthly if that was intended.
+BIMONTHLY_FREQ = '2ME' 
+
+def process_insar_to_csv():
+    print(f"Opening InSAR data from: {insar_path}")
+    
+    with h5py.File(insar_path, 'r') as f:
+        # 1. Load Timeline and Filter for 2015-2025
+        # COMET-LiCS typically stores dates as YYYYMMDD strings
+        imdates = f['imdates'][:].astype(str)
+        dates = pd.to_datetime(imdates, format='%Y%m%d')
+        
+        time_mask = (dates >= pd.Timestamp(START_DATE)) & (dates <= pd.Timestamp(END_DATE))
+        valid_dates = dates[time_mask]
+        
+        # 2. Extract Cumulative Displacement
+        # Subset the 3D data array temporally to save memory
+        cum_data = f['cum'][time_mask, :, :] 
+        
+        # 3. Construct Lat/Lon Grids
+        # Note: If your specific HDF5 doesn't contain explicit 'lat'/'lon' arrays, 
+        # it will contain corner coordinates in attributes. Adjust here if necessary.
+        if 'lat' in f and 'lon' in f:
+            lats = f['lat'][:]
+            lons = f['lon'][:]
+            if lats.ndim == 1:
+                lons, lats = np.meshgrid(lons, lats)
+        else:
+            # Fallback if standard coordinates aren't 2D arrays (Common in some InSAR outputs)
+            rows, cols = cum_data.shape[1], cum_data.shape[2]
+            # Adjust these attributes based on your HDF5 file's metadata
+            lat_first = f.attrs.get('y_first', LAT_BOUNDS[1]) 
+            lon_first = f.attrs.get('x_first', LON_BOUNDS[0])
+            lat_step = f.attrs.get('y_step', -0.0008)
+            lon_step = f.attrs.get('x_step', 0.0008)
+            
+            lats = lat_first + np.arange(rows) * lat_step
+            lons = lon_first + np.arange(cols) * lon_step
+            lons, lats = np.meshgrid(lons, lats)
+
+    print("Subsetting geographically...")
+    # 4. Filter Spatially by Region Bounds
+    spatial_mask = (
+        (lats >= LAT_BOUNDS[0]) & (lats <= LAT_BOUNDS[1]) &
+        (lons >= LON_BOUNDS[0]) & (lons <= LON_BOUNDS[1])
+    )
+    
+    # Flatten the spatial arrays for the valid pixels
+    lats_flat = lats[spatial_mask]
+    lons_flat = lons[spatial_mask]
+    cum_flat = cum_data[:, spatial_mask] # Shape: (Time, Pixels)
+    
+    if lats_flat.size == 0:
+        raise ValueError(f"No data found within the specified bounds for {REGION_NAME}.")
+
+    print(f"Creating {GRID_RESOLUTION}° spatial averages...")
+    # 5. Bin coordinates to nearest 0.1 degree
+    # Adding a small offset before rounding ensures grid snaps precisely to [32.0, 32.1, ...]
+    lat_bins = np.round(lats_flat / GRID_RESOLUTION) * GRID_RESOLUTION
+    lon_bins = np.round(lons_flat / GRID_RESOLUTION) * GRID_RESOLUTION
+    
+    # Create a DataFrame for the raw pixel timeseries
+    df_pixels = pd.DataFrame(cum_flat.T, columns=valid_dates)
+    df_pixels['lat_bin'] = lat_bins
+    df_pixels['lon_bin'] = lon_bins
+    
+    # Average pixels falling into the same 0.1 x 0.1 degree grid
+    df_spatial_avg = df_pixels.groupby(['lat_bin', 'lon_bin']).mean().reset_index()
+
+    print("Formatting temporal data and resampling to bimonthly intervals...")
+    # 6. Restructure (Melt) the DataFrame for time-series format
+    df_melted = df_spatial_avg.melt(
+        id_vars=['lat_bin', 'lon_bin'], 
+        var_name='date', 
+        value_name='cum_displacement_mm'
+    )
+    
+    df_melted.rename(columns={'lat_bin': 'lat', 'lon_bin': 'lon'}, inplace=True)
+    df_melted['date'] = pd.to_datetime(df_melted['date'])
+    
+    # 7. Resample to Bimonthly Data per spatial bin
+    df_melted.set_index('date', inplace=True)
+    df_bimonthly = df_melted.groupby(['lat', 'lon']).resample(BIMONTHLY_FREQ).mean().reset_index()
+
+    # Calculate month-to-month velocity/difference if needed
+    # Sort logically first
+    df_bimonthly = df_bimonthly.sort_values(by=['lat', 'lon', 'date'])
+    df_bimonthly['velocity_diff'] = df_bimonthly.groupby(['lat', 'lon'])['cum_displacement_mm'].diff().fillna(0)
+
+    # 8. Add Identifiers and format output columns
+    df_bimonthly['region_name'] = REGION_NAME
+    
+    # Format pixel_id as: Lenjanat_32.0_51.5
+    # Force single decimal formatting to avoid floating point artifacts (e.g., 32.000000001)
+    df_bimonthly['pixel_id'] = (
+        df_bimonthly['region_name'] + "_" + 
+        df_bimonthly['lat'].map(lambda x: f"{x:.1f}") + "_" + 
+        df_bimonthly['lon'].map(lambda x: f"{x:.1f}")
+    )
+    
+    # Reorder columns to match requested format
+    cols_order = ['region_name', 'pixel_id', 'lat', 'lon', 'date', 'cum_displacement_mm', 'velocity_diff']
+    df_final = df_bimonthly[cols_order].copy()
+    
+    # Format date to clean string (M/D/YYYY) as requested
+    df_final['date'] = df_final['date'].dt.strftime('%-m/%-d/%Y')
+
+    # 9. Save to CSV
+    print(f"Exporting to {output_csv}...")
+    df_final.to_csv(output_csv, index=False)
+    print("--- Process Complete ---")
+    print(f"Total bimonthly records exported: {len(df_final)}")
+    print(df_final.head())
+
+if __name__ == "__main__":
+    process_insar_to_csv()

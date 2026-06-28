@@ -1,0 +1,38 @@
+--- Starting Hyperparameter Tuning and Training ---
+Tuning and Training Lasso...
+  Best Params for Lasso: {'alpha': 0.0001}
+Tuning and Training ElasticNet...
+  Best Params for ElasticNet: {'l1_ratio': 0.1, 'alpha': 0.0001}
+Tuning and Training RandomForest...
+  Best Params for RandomForest: {'n_estimators': 50, 'min_samples_split': 5, 'max_depth': 20}
+Tuning and Training LightGBM...
+  Best Params for LightGBM: {'num_leaves': 31, 'n_estimators': 200, 'max_depth': -1, 'learning_rate': 0.05}
+Tuning and Training XGBoost...
+  Best Params for XGBoost: {'subsample': 0.8, 'n_estimators': 200, 'max_depth': 5, 'learning_rate': 0.1}
+Tuning and Training ANN...
+  Best Params for ANN: {'learning_rate_init': 0.001, 'hidden_layer_sizes': (128, 64), 'alpha': 0.001}
+
+
+--- Model Evaluation Summary (Tuned 3-Step Forward Models) ---
+                  R2     RMSE      MAE
+Lasso         0.9111  15.0703  10.0093
+ElasticNet    0.9111  15.0688  10.0056
+RandomForest  0.8129  21.8671  15.8968
+LightGBM      0.8626  18.7419  12.6941
+XGBoost       0.8606  18.8731  12.7844
+ANN           0.9135  14.8710  10.2994
+
+Plotting time series prediction results for 4 sample pixels...
+Overall Best Model selected for time-series visualization: ANN
+
+
+Calculating SHAP values for LightGBM model...
+
+Calculating Random Forest Feature Importance...
+
+Calculating XGBoost Feature Importance...
+
+Calculating Mutual Information Scores...
+
+
+All processes completed and plots saved successfully!

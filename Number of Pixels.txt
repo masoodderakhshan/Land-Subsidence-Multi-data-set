@@ -1,0 +1,74 @@
+import pandas as pd
+
+# 1. Define File Path and Study Areas
+file_path = r"/content/Combined_Dataset.csv"
+
+study_areas = [
+    {"name": "Urmia", "lat": [37.0, 38.5], "lon": [44.5, 46.5]},
+    {"name": "Tehran", "lat": [35.0, 36.0], "lon": [50.5, 51.75]},
+    {"name": "Lenjanat", "lat": [32.0, 32.5], "lon": [51.5, 52.0]}
+]
+
+def get_study_area(lat, lon, areas):
+    """Check which study area a pixel belongs to based on its coordinates."""
+    for area in areas:
+        if (area["lat"][0] <= lat <= area["lat"][1]) and \
+           (area["lon"][0] <= lon <= area["lon"][1]):
+            return area["name"]
+    return "Unknown/Other"
+
+def main():
+    print(f"Loading dataset from:\n{file_path}\nPlease wait...\n")
+    
+    try:
+        # Load the dataset
+        df = pd.read_csv(file_path)
+    except FileNotFoundError:
+        print("Error: The file could not be found. Please check the file path.")
+        return
+
+    # 2. Group by Lat and Lon to find unique pixels and count their time steps (rows)
+    # If your dataset has a specific 'date' column and you only want unique dates, 
+    # you can replace .size() with ['date'].nunique()
+    pixel_stats = df.groupby(['lat', 'lon']).size().reset_index(name='time_steps')
+
+    # 3. Classify each pixel into its respective study area
+    pixel_stats['region'] = pixel_stats.apply(
+        lambda row: get_study_area(row['lat'], row['lon'], study_areas), axis=1
+    )
+
+    # 4. Generate the Terminal Report
+    print("=" * 60)
+    print(f"{'PIXEL LOCATION AND TIME STEP REPORT':^60}")
+    print("=" * 60)
+
+    # Get a list of all regions to report (Defined areas + Any that fall outside)
+    all_regions = [area["name"] for area in study_areas] + ["Unknown/Other"]
+
+    total_pixels = 0
+
+    for region in all_regions:
+        # Filter pixels for the current region
+        region_pixels = pixel_stats[pixel_stats['region'] == region]
+        pixel_count = len(region_pixels)
+        total_pixels += pixel_count
+        
+        print(f"\n--- Region: {region.upper()} | Total Pixels: {pixel_count} ---")
+        
+        if pixel_count == 0:
+            print("  (No pixels found in this bounding box)")
+        else:
+            # Print each pixel's details
+            for idx, row in region_pixels.iterrows():
+                print(f"  Pixel -> Lat: {row['lat']:.4f}, Lon: {row['lon']:.4f} | Time Steps: {int(row['time_steps'])}")
+
+    print("\n" + "=" * 60)
+    print(f"TOTAL UNIQUE PIXELS IN DATASET: {total_pixels}")
+    print("=" * 60)
+
+    # Optional: Save this summary report to a CSV file in case the terminal cuts off the text
+    # pixel_stats.to_csv("Pixel_Time_Steps_Report.csv", index=False)
+    # print("\nA summary has also been saved to 'Pixel_Time_Steps_Report.csv'.")
+
+if __name__ == "__main__":
+    main()

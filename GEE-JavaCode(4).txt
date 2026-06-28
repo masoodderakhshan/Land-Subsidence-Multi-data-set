@@ -1,0 +1,447 @@
+// ============================================================
+//  GEE Data Extraction — Iran Land Subsidence Study
+//  VERSION 4  — Pixel-level output at 0.1° × 0.1° grid
+//
+//  OUTPUT FORMAT (one row per pixel per period):
+//    region_name | pixel_id | lat | lon | date | var1 | var2 ...
+//
+//  Grid stats:
+//    Urmia      336 px  |  Tehran     143 px  |  Neyshabur 128 px
+//    Marvdasht  176 px  |  Lenjanat    36 px  |  DolatAbad  99 px
+//    Bardsir    176 px  |  Semnan      48 px
+//    TOTAL    1 142 pixels  ×  ~60 bimonthly periods  =  ~68 500 rows
+//
+//  KEY CHANGES FROM v3:
+//    • regionFC replaced by pixelFC — a FeatureCollection of
+//      1 142 point features on a 0.1° grid, each carrying
+//      region_name, pixel_id, lat, lon properties.
+//    • spatialMeanByRegion() replaced by
+//      composite.sampleRegions() — samples the composite image
+//      at each 0.1° point and returns one feature per point.
+//    • safeComposite() and bimonthly date logic unchanged.
+//    • All band selections and scale factors unchanged from v3.
+// ============================================================
+
+
+// ─────────────────────────────────────────────────────────────
+// 0.  SETTINGS
+// ─────────────────────────────────────────────────────────────
+var START_DATE   = '2015-01-01';
+var END_DATE     = '2025-01-01';
+var BI_DAYS      = 61;
+var GRID_DEG     = 0.1;        // 0.1° pixel spacing
+var SAMPLE_SCALE = 11000;      // metres — matches SMAP native res
+var NULL_VAL     = -9999;
+
+
+// ─────────────────────────────────────────────────────────────
+// 1.  BUILD 0.1° PIXEL GRID FOR ALL 8 REGIONS
+//     Each feature: {region_name, pixel_id, lat, lon}
+//     pixel_id format: "RegionName_lat_lon"  e.g. "Tehran_35.5_51.2"
+// ─────────────────────────────────────────────────────────────
+var regionDefs = [
+  {name:'Urmia',     lonMin:44.5, lonMax:46.5, latMin:37.0, latMax:38.5},
+  {name:'Tehran',    lonMin:50.5, lonMax:51.75,latMin:35.0, latMax:36.0},
+  {name:'Neyshabur', lonMin:58.0, lonMax:59.5, latMin:35.75,latMax:36.5},
+  {name:'Marvdasht', lonMin:52.0, lonMax:53.5, latMin:29.5, latMax:30.5},
+  {name:'Lenjanat',  lonMin:51.5, lonMax:52.0, latMin:32.0, latMax:32.5},
+  {name:'DolatAbad', lonMin:56.0, lonMax:57.0, latMin:28.0, latMax:28.75},
+  {name:'Bardsir',   lonMin:56.0, lonMax:57.5, latMin:30.0, latMax:31.0},
+  {name:'Semnan',    lonMin:53.0, lonMax:53.75,latMin:35.25,latMax:35.75}
+];
+
+// JavaScript helper: round to 1 decimal place
+function r1(x) { return Math.round(x * 10) / 10; }
+
+// Build a flat array of ee.Feature points across all regions
+var allPixelFeatures = [];
+
+regionDefs.forEach(function(reg) {
+  // Generate lat/lon sequences at 0.1° spacing
+  var lats = [], lat = r1(reg.latMin);
+  while (lat <= r1(reg.latMax) + 0.001) { lats.push(r1(lat)); lat = r1(lat + GRID_DEG); }
+
+  var lons = [], lon = r1(reg.lonMin);
+  while (lon <= r1(reg.lonMax) + 0.001) { lons.push(r1(lon)); lon = r1(lon + GRID_DEG); }
+
+  lats.forEach(function(la) {
+    lons.forEach(function(lo) {
+      var pid = reg.name + '_' + la.toFixed(1) + '_' + lo.toFixed(1);
+      allPixelFeatures.push(
+        ee.Feature(
+          ee.Geometry.Point([lo, la]),
+          {
+            region_name: reg.name,
+            pixel_id:    pid,
+            lat:         la,
+            lon:         lo
+          }
+        )
+      );
+    });
+  });
+});
+
+var pixelFC = ee.FeatureCollection(allPixelFeatures);
+print('Total pixels in grid:', pixelFC.size());   // should be 1142
+
+// Union geometry for filtering source collections
+var iranAOI = pixelFC.geometry().bounds();
+
+
+// ─────────────────────────────────────────────────────────────
+// 2.  BIMONTHLY DATE SEQUENCE
+// ─────────────────────────────────────────────────────────────
+var startMs = ee.Date(START_DATE).millis();
+var endMs   = ee.Date(END_DATE).millis();
+var stepMs  = ee.Number(BI_DAYS).multiply(86400000);
+var nSteps  = endMs.subtract(startMs).divide(stepMs).floor();
+
+var periodStarts = ee.List.sequence(0, nSteps.subtract(1)).map(function(i) {
+  return ee.Date(startMs.add(ee.Number(i).multiply(stepMs)));
+});
+print('Total bimonthly periods:', periodStarts.size());
+
+
+// ─────────────────────────────────────────────────────────────
+// 3.  CORE HELPERS
+// ─────────────────────────────────────────────────────────────
+
+// 3a. Safe composite — returns -9999 constant image if collection empty
+function safeComposite(col, bandNames, aggType) {
+  var isEmpty = col.size().eq(0);
+
+  // Build a typed null image with correct band names
+  var bandCount = bandNames.length;
+  var nullImg   = ee.Image.constant(ee.List.repeat(NULL_VAL, bandCount))
+                    .rename(bandNames)
+                    .toFloat();
+
+  var realImg = ee.Image(
+    aggType === 'sum' ? col.sum() : col.mean()
+  ).toFloat();
+
+  return ee.Image(ee.Algorithms.If(isEmpty, nullImg, realImg));
+}
+
+// 3b. Sample composite at all 1142 pixel points, add date property
+//     sampleRegions() returns one Feature per point with all band
+//     values as properties — exactly one row per pixel per period.
+function samplePixels(composite, bandNames, dateStr) {
+  return composite
+    .select(bandNames)
+    .sampleRegions({
+      collection: pixelFC,
+      properties: ['region_name', 'pixel_id', 'lat', 'lon'],
+      scale:      SAMPLE_SCALE,
+      geometries: false          // don't export geometry — keeps CSV clean
+    })
+    .map(function(f) { return f.set('date', dateStr); });
+}
+
+// 3c. Full pipeline over all periods
+function buildFC(col, bandNames, aggType) {
+  var fcList = periodStarts.map(function(startDate) {
+    startDate     = ee.Date(startDate);
+    var endDate   = startDate.advance(BI_DAYS, 'day');
+    var dateStr   = startDate.format('YYYY-MM-dd');
+    var filtered  = col.filterDate(startDate, endDate);
+    var composite = safeComposite(filtered, bandNames, aggType);
+    return samplePixels(composite, bandNames, dateStr);
+  });
+  return ee.FeatureCollection(fcList).flatten();
+}
+
+
+// ─────────────────────────────────────────────────────────────
+// 4.  DATASET A — SMAP L4  (SPL4SMGP/008, 11 km, 3-hourly)
+// ─────────────────────────────────────────────────────────────
+var SMAP_BANDS = [
+  'sm_surface', 'sm_rootzone', 'sm_profile',
+  'soil_temp_layer1', 'soil_temp_layer2',
+  'soil_temp_layer3', 'soil_temp_layer4',
+  'land_evapotranspiration_flux',
+  'precipitation_total_surface_flux',
+  'windspeed_lowatmmodlay',
+  'temp_lowatmmodlay'
+];
+
+var smapCol = ee.ImageCollection('NASA/SMAP/SPL4SMGP/008')
+  .filterBounds(iranAOI)
+  .filterDate(START_DATE, END_DATE)
+  .select(SMAP_BANDS);
+
+print('SMAP image count:', smapCol.size());
+var smapFC = buildFC(smapCol, SMAP_BANDS, 'mean');
+
+
+// ─────────────────────────────────────────────────────────────
+// 5.  DATASET B — CHIRPS Daily  (5 km, summed per period)
+// ─────────────────────────────────────────────────────────────
+var CHIRPS_BANDS = ['precipitation'];
+
+var chirpsCol = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+  .filterBounds(iranAOI)
+  .filterDate(START_DATE, END_DATE)
+  .select(CHIRPS_BANDS);
+
+print('CHIRPS image count:', chirpsCol.size());
+var chirpsFC = buildFC(chirpsCol, CHIRPS_BANDS, 'sum');
+
+
+// ─────────────────────────────────────────────────────────────
+// 6.  DATASET C — MODIS MOD16 ET (500 m, 8-day, merged GF+std)
+// ─────────────────────────────────────────────────────────────
+function scaleMOD16(img) {
+  var mask = img.select('ET').neq(32767).and(img.select('ET').neq(32766));
+  return img.select('ET') .multiply(0.1)   .rename('ET_mm8d')
+    .addBands(img.select('PET').multiply(0.1)   .rename('PET_mm8d'))
+    .addBands(img.select('LE') .multiply(0.0001).rename('LE_MJm2d'))
+    .updateMask(mask)
+    .copyProperties(img, ['system:time_start']);
+}
+
+var MOD16_BANDS = ['ET_mm8d', 'PET_mm8d', 'LE_MJm2d'];
+
+var mod16Col = ee.ImageCollection('MODIS/061/MOD16A2GF')
+  .filterBounds(iranAOI).filterDate(START_DATE, '2021-01-01')
+  .select(['ET','PET','LE']).map(scaleMOD16)
+  .merge(
+    ee.ImageCollection('MODIS/061/MOD16A2')
+      .filterBounds(iranAOI).filterDate('2021-01-01', END_DATE)
+      .select(['ET','PET','LE']).map(scaleMOD16)
+  );
+
+print('MOD16 merged image count:', mod16Col.size());
+var mod16FC = buildFC(mod16Col, MOD16_BANDS, 'sum');
+
+
+// ─────────────────────────────────────────────────────────────
+// 7.  DATASET D — ERA5-Land  (0.1° ~11 km, hourly → bimonthly mean)
+// ─────────────────────────────────────────────────────────────
+var ERA5_BANDS = [
+  'temperature_2m',
+  'soil_temperature_level_1', 'soil_temperature_level_2',
+  'soil_temperature_level_3', 'soil_temperature_level_4',
+  'volumetric_soil_water_layer_1', 'volumetric_soil_water_layer_2',
+  'volumetric_soil_water_layer_3', 'volumetric_soil_water_layer_4',
+  'u_component_of_wind_10m', 'v_component_of_wind_10m'
+];
+
+var era5Col = ee.ImageCollection('ECMWF/ERA5_LAND/HOURLY')
+  .filterBounds(iranAOI)
+  .filterDate(START_DATE, END_DATE)
+  .select(ERA5_BANDS);
+
+print('ERA5-Land image count:', era5Col.size());
+var era5FC = buildFC(era5Col, ERA5_BANDS, 'mean');
+
+// Derive scalar wind speed after sampling
+var era5FCwithWind = era5FC.map(function(feat) {
+  var u  = ee.Number(feat.get('u_component_of_wind_10m'));
+  var v  = ee.Number(feat.get('v_component_of_wind_10m'));
+  var ws = ee.Algorithms.If(
+    u.neq(NULL_VAL).and(v.neq(NULL_VAL)),
+    u.pow(2).add(v.pow(2)).sqrt(),
+    NULL_VAL
+  );
+  return feat.set('wind_speed_ms', ws);
+});
+
+
+// ─────────────────────────────────────────────────────────────
+// 8.  DATASET E — MODIS LST MOD11A2  (1 km, 8-day)
+// ─────────────────────────────────────────────────────────────
+function scaleLST(img) {
+  var qcMask   = img.select('QC_Day').bitwiseAnd(3).eq(0);
+  var fillMask = img.select('LST_Day_1km').neq(0);
+  return img.select('LST_Day_1km')  .multiply(0.02).rename('LST_day_K')
+    .addBands(img.select('LST_Night_1km').multiply(0.02).rename('LST_night_K'))
+    .updateMask(qcMask.and(fillMask))
+    .copyProperties(img, ['system:time_start']);
+}
+
+var LST_BANDS = ['LST_day_K', 'LST_night_K'];
+
+var lstCol = ee.ImageCollection('MODIS/061/MOD11A2')
+  .filterBounds(iranAOI)
+  .filterDate(START_DATE, END_DATE)
+  .select(['LST_Day_1km','LST_Night_1km','QC_Day'])
+  .map(scaleLST);
+
+print('MODIS LST image count:', lstCol.size());
+var lstFC = buildFC(lstCol, LST_BANDS, 'mean');
+
+
+// ─────────────────────────────────────────────────────────────
+// 9.  DATASET F — GRACE-FO Mascon CRI  (~55 km, monthly)
+//     Empty windows (no image in 61-day period) → -9999
+// ─────────────────────────────────────────────────────────────
+var GRACE_BANDS = ['lwe_thickness'];
+
+var graceCol = ee.ImageCollection('NASA/GRACE/MASS_GRIDS_V04/MASCON_CRI')
+  .filterBounds(iranAOI)
+  .filterDate(START_DATE, END_DATE)
+  .select(GRACE_BANDS);
+
+print('GRACE-FO image count:', graceCol.size());
+var graceFC = buildFC(graceCol, GRACE_BANDS, 'mean');
+
+
+// ─────────────────────────────────────────────────────────────
+// 10.  EXPORTS TO GOOGLE DRIVE
+//      Folder: GEE_Iran_Subsidence_v4/
+//
+//  OUTPUT COLUMNS for each CSV:
+//    region_name | pixel_id | lat | lon | date | <variable bands>
+//
+//  One row = one 0.1° pixel × one bimonthly period
+//  ~68 500 rows per dataset
+// ─────────────────────────────────────────────────────────────
+var FOLDER   = 'GEE_Iran_Subsidence_v4';
+var META_SEL = ['region_name', 'pixel_id', 'lat', 'lon', 'date'];
+
+Export.table.toDrive({
+  collection:     smapFC,
+  description:    'Iran_SMAP_L4_pixels_v4',
+  folder:         FOLDER,
+  fileNamePrefix: 'SMAP_L4_pixels_v4',
+  fileFormat:     'CSV',
+  selectors:      META_SEL.concat(SMAP_BANDS)
+});
+
+Export.table.toDrive({
+  collection:     chirpsFC,
+  description:    'Iran_CHIRPS_pixels_v4',
+  folder:         FOLDER,
+  fileNamePrefix: 'CHIRPS_pixels_v4',
+  fileFormat:     'CSV',
+  selectors:      META_SEL.concat(CHIRPS_BANDS)
+});
+
+Export.table.toDrive({
+  collection:     mod16FC,
+  description:    'Iran_MOD16_ET_pixels_v4',
+  folder:         FOLDER,
+  fileNamePrefix: 'MOD16_ET_pixels_v4',
+  fileFormat:     'CSV',
+  selectors:      META_SEL.concat(MOD16_BANDS)
+});
+
+Export.table.toDrive({
+  collection:     era5FCwithWind,
+  description:    'Iran_ERA5Land_pixels_v4',
+  folder:         FOLDER,
+  fileNamePrefix: 'ERA5_Land_pixels_v4',
+  fileFormat:     'CSV',
+  selectors:      META_SEL.concat([
+    'temperature_2m',
+    'soil_temperature_level_1','soil_temperature_level_2',
+    'soil_temperature_level_3','soil_temperature_level_4',
+    'volumetric_soil_water_layer_1','volumetric_soil_water_layer_2',
+    'volumetric_soil_water_layer_3','volumetric_soil_water_layer_4',
+    'wind_speed_ms'
+  ])
+});
+
+Export.table.toDrive({
+  collection:     lstFC,
+  description:    'Iran_MOD11_LST_pixels_v4',
+  folder:         FOLDER,
+  fileNamePrefix: 'MOD11_LST_pixels_v4',
+  fileFormat:     'CSV',
+  selectors:      META_SEL.concat(LST_BANDS)
+});
+
+Export.table.toDrive({
+  collection:     graceFC,
+  description:    'Iran_GRACE_FO_pixels_v4',
+  folder:         FOLDER,
+  fileNamePrefix: 'GRACE_FO_pixels_v4',
+  fileFormat:     'CSV',
+  selectors:      META_SEL.concat(GRACE_BANDS)
+});
+
+
+// ─────────────────────────────────────────────────────────────
+// 11.  MAP VISUALISATION
+// ─────────────────────────────────────────────────────────────
+Map.centerObject(pixelFC.geometry().bounds(), 5);
+
+// Show the pixel grid as dots
+Map.addLayer(pixelFC, {color:'FF0000'}, 'Pixel Grid (0.1°)', false);
+
+// Show region outlines for context
+var regionOutlines = ee.FeatureCollection(regionDefs.map(function(r) {
+  return ee.Feature(
+    ee.Geometry.Rectangle([r.lonMin, r.latMin, r.lonMax, r.latMax]),
+    {name: r.name}
+  );
+}));
+Map.addLayer(regionOutlines, {color:'0000FF'}, 'Region Bounding Boxes');
+
+// Sample SMAP snapshot
+var smapSnap = smapCol.filterDate('2020-01-01','2020-03-03').mean();
+Map.addLayer(smapSnap.select('sm_surface'), {
+  min:0, max:0.4,
+  palette:['#ffffcc','#a1dab4','#41b6c4','#2c7fb8','#253494']
+}, 'SMAP surface SM (Jan-Feb 2020)');
+
+
+// ─────────────────────────────────────────────────────────────
+// 12.  SANITY CHECKS
+// ─────────────────────────────────────────────────────────────
+// Verify pixel count per region
+print('Pixel count by region:',
+  pixelFC.aggregate_histogram('region_name'));
+
+// Check a Tehran pixel for one period
+print('SMAP sample — Tehran pixels, first period:',
+  smapFC
+    .filter(ee.Filter.eq('region_name', 'Tehran'))
+    .filter(ee.Filter.eq('date', '2015-01-01'))
+    .limit(3)
+);
+
+// Check GRACE (some periods will show -9999 — expected)
+print('GRACE sample — Urmia, first 6 periods:',
+  graceFC
+    .filter(ee.Filter.eq('region_name', 'Urmia'))
+    .filter(ee.Filter.eq('pixel_id', 'Urmia_37.0_44.5'))
+    .limit(6)
+);
+
+
+// ─────────────────────────────────────────────────────────────
+// 13.  POST-PROCESSING IN PYTHON
+// ─────────────────────────────────────────────────────────────
+// After downloading, merge all CSVs and handle nulls:
+//
+//   import pandas as pd, glob
+//
+//   # Load and merge all datasets on pixel_id + date
+//   dfs = {}
+//   for f in glob.glob('GEE_Iran_Subsidence_v4/*.csv'):
+//       key = f.split('_')[1]           # SMAP, CHIRPS, MOD16, etc.
+//       dfs[key] = pd.read_csv(f)
+//
+//   # Start from SMAP as base (has most variables)
+//   merged = dfs['SMAP']
+//   for key, df in dfs.items():
+//       if key == 'SMAP': continue
+//       cols = ['pixel_id','date'] + [c for c in df.columns
+//                                     if c not in merged.columns]
+//       merged = merged.merge(df[cols], on=['pixel_id','date'], how='left')
+//
+//   # Replace -9999 with NaN
+//   merged.replace(-9999, float('nan'), inplace=True)
+//
+//   # Interpolate GRACE gaps within each pixel time series
+//   grace_cols = ['lwe_thickness']
+//   for col in grace_cols:
+//       merged[col] = merged.groupby('pixel_id')[col].transform(
+//           lambda s: s.interpolate(method='linear', limit_direction='both'))
+//
+//   merged.to_csv('Iran_subsidence_all_pixels_merged.csv', index=False)
+//   print(merged.shape)   # expected ~68500 rows
+// ============================================================
