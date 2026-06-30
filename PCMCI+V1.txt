@@ -1,0 +1,184 @@
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.preprocessing import StandardScaler
+import warnings
+
+# Tigramite imports for PCMCI+ Causal Discovery
+import tigramite
+from tigramite import data_processing as pp
+from tigramite.pcmci import PCMCI
+from tigramite.independence_tests.parcorr import ParCorr
+from tigramite import plotting as tp
+
+warnings.filterwarnings('ignore')
+
+# 1. Set aesthetic style for plots
+plt.rcParams['font.family'] = 'DejaVu Serif'
+# ADDED: Set global default for tick labels (colorbar numbers)
+plt.rcParams['xtick.labelsize'] = 14 
+plt.rcParams['ytick.labelsize'] = 14 
+
+# --- Study Areas ---
+study_areas = [
+    {"name": "Urmia", "lat": [37.0, 38.5], "lon": [44.5, 46.5]},
+    {"name": "Tehran", "lat": [35.0, 36.0], "lon": [50.5, 51.75]},
+    {"name": "Lenjanat", "lat": [32.0, 32.5], "lon": [51.5, 52.0]},
+    {"name": "Semnan", "lat": [35.25, 35.8], "lon": [53.0, 53.75]},
+    {"name": "Marvdasht", "lat": [29.5, 30.5], "lon": [52.0, 53.5]}
+]
+
+features_of_interest = [
+    'volumetric_soil_water_layer_4',
+    'lwe_thickness',
+    'sm_profile',
+    'LST_day_K',
+    'ET_mm8d',
+    'precipitation'
+]
+target = 'velocity_diff'
+all_vars = features_of_interest + [target]
+
+# 2. Load Data
+file_path = r"/content/Combined_Dataset.csv"
+try:
+    df = pd.read_csv(file_path)
+except FileNotFoundError:
+    print(f"File not found at {file_path}. Please check the path.")
+    raise
+
+# Preprocessing
+df['date'] = pd.to_datetime(df['date'])
+df.replace(-9999, np.nan, inplace=True) # Handle no-data values
+
+# 3. Map Coordinates to Study Areas
+print("Mapping pixels to study areas...")
+df['region_name'] = 'Unknown'
+for area in study_areas:
+    mask = (
+        (df['lat'] >= area['lat'][0]) & (df['lat'] <= area['lat'][1]) &
+        (df['lon'] >= area['lon'][0]) & (df['lon'] <= area['lon'][1])
+    )
+    df.loc[mask, 'region_name'] = area['name']
+
+# Filter out pixels that don't belong to our predefined basins
+df = df[df['region_name'] != 'Unknown'].copy()
+
+# 4. Aggregate by Region (Mean across all pixels in the basin)
+print("Aggregating data by region to create continuous time series...")
+df_subset = df[['date', 'region_name'] + all_vars].copy()
+
+# Group by region and date to get the spatial average per timestep
+df_agg = df_subset.groupby(['region_name', 'date'])[all_vars].mean().reset_index()
+
+# Sort chronologically
+df_agg = df_agg.sort_values(by=['region_name', 'date']).reset_index(drop=True)
+
+# Interpolate missing values (PCMCI requires continuous, gap-free time series)
+df_agg[all_vars] = df_agg.groupby('region_name')[all_vars].transform(
+    lambda x: x.interpolate(method='linear', limit_direction='both')
+)
+
+# 5. Run PCMCI+ Causal Discovery for each Region
+print("\n" + "="*50)
+print("STARTING PCMCI+ CAUSAL DISCOVERY")
+print("="*50)
+
+pcmci_results = {}
+
+for region in df_agg['region_name'].unique():
+    print(f"\n---> Processing Region: {region}")
+
+    # Extract time series for the current region
+    region_data = df_agg[df_agg['region_name'] == region][all_vars].copy()
+
+    if len(region_data) < 20:
+        print(f"Skipping {region}: Not enough time steps ({len(region_data)}) for causal discovery.")
+        continue
+
+    # Standardize data (Highly recommended for Partial Correlation)
+    scaler = StandardScaler()
+    scaled_data = scaler.fit_transform(region_data)
+
+    # Initialize Tigramite DataFrame
+    tg_dataframe = pp.DataFrame(scaled_data, datatime=np.arange(len(scaled_data)), var_names=all_vars)
+
+    # Initialize Conditional Independence Test
+    cond_ind_test = ParCorr(significance='analytic')
+
+    # Initialize PCMCI
+    pcmci = PCMCI(dataframe=tg_dataframe, cond_ind_test=cond_ind_test, verbosity=0)
+
+    try:
+        # Run PCMCI+ (Includes contemporaneous/lag 0 discovery)
+        results = pcmci.run_pcmciplus(tau_min=0, tau_max=3, pc_alpha=0.05)
+        pcmci_results[region] = results
+
+        # Extract graph matrix and values
+        graph = results['graph']
+        val_matrix = results['val_matrix']
+        p_matrix = results['p_matrix']
+
+        # ---------------------------------------------------------------------
+        # Terminal Reporting of All Analysis Values
+        # ---------------------------------------------------------------------
+        print(f"\n--- Detailed Analysis Values for {region} ---")
+        print(f"{'Source (Variable i)':<32} | {'Target (Variable j)':<32} | {'Lag':<4} | {'Link':<5} | {'MCI Value':<10} | {'p-value'}")
+        print("-" * 110)
+
+        for i, var_i in enumerate(all_vars):
+            for j, var_j in enumerate(all_vars):
+                for tau in range(graph.shape[2]):
+                    val = val_matrix[i, j, tau]
+                    pval = p_matrix[i, j, tau]
+                    link = graph[i, j, tau]
+
+                    # Skip self-links at lag 0 (always 1.0, structurally uninformative)
+                    if i == j and tau == 0:
+                        continue
+
+                    # Skip cases where the test couldn't be performed (NaN)
+                    if np.isnan(val) or np.isnan(pval):
+                        continue
+
+                    display_link = link if link != "" else "none"
+                    is_sig = "*" if link != "" else ""
+
+                    print(f"{var_i:<32} | {var_j:<32} | {tau:<4} | {display_link:<5} | {val:>9.4f} | {pval:>7.4f} {is_sig}")
+
+        print("-" * 110)
+        print("Note: '*' indicates a structurally identified causal link at alpha=0.05\n")
+        # ---------------------------------------------------------------------
+
+        # 6. Plot the Causal Graph
+        tp.plot_graph(
+            val_matrix=val_matrix,
+            graph=graph,
+            var_names=all_vars,
+            link_colorbar_label='MCI Partial Correlation',
+            node_colorbar_label='Auto-correlation',
+            show_autodependency_lags=False,
+            figsize=(7, 6)
+        )
+
+        # --- ADDED: Explicitly increase colorbar number font sizes ---
+        for ax in plt.gcf().axes:
+            ax.tick_params(labelsize=14) 
+        # -----------------------------------------------------------
+
+        # Add the title using standard matplotlib after graph is drawn
+        plt.suptitle(f"PCMCI+ Causal Graph: {region} Basin\n(alpha=0.05, max_lag=3)",
+                     fontsize=15, weight='bold', y=1.05)
+
+        # Save Plot
+        save_path = f"PCMCI_Graph_{region}.png"
+        plt.savefig(save_path, dpi=400, bbox_inches='tight')
+        plt.close('all')
+
+        print(f"Graph successfully generated and saved to {save_path}")
+
+    except Exception as e:
+        print(f"An error occurred while running PCMCI+ for {region}: {e}")
+
+print("\nCausal Discovery complete. Check the directory for saved graph images.")

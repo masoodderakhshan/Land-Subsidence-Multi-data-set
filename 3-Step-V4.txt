@@ -1,0 +1,290 @@
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import shap
+import lightgbm as lgb
+import xgboost as xgb
+from sklearn.linear_model import ElasticNet, Lasso
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.neural_network import MLPRegressor
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.feature_selection import mutual_info_regression
+from sklearn.model_selection import RandomizedSearchCV, KFold
+import warnings
+
+warnings.filterwarnings('ignore')
+
+# 1. Set aesthetic style for plots (Requirement 1: Font change to 'DejaVu Serif')
+plt.rcParams['font.family'] = 'DejaVu Serif'
+sns.set_theme(style="whitegrid", palette="muted", rc={"font.family": "DejaVu Serif"})
+
+# 1. Load Data
+file_path = r"/content/Combined_Dataset.csv"
+try:
+    df = pd.read_csv(file_path)
+except FileNotFoundError:
+    print(f"File not found at {file_path}. Please check the path.")
+    raise
+
+# 2. Preprocessing & Handling Missing Values
+df['date'] = pd.to_datetime(df['date'])
+# Replace missing/nodata values (-9999 or empty) with NaN
+df.replace(-9999, np.nan, inplace=True)
+
+# Sort properly for time-series operations
+df = df.sort_values(by=['lat', 'lon', 'date']).reset_index(drop=True)
+
+# 3. Create 3-Step Forward Target 
+# Shift target variable by -3 within each spatial group (lat, lon)
+df['target_t_plus_3'] = df.groupby(['lat', 'lon'])['cum_displacement_mm'].shift(-3)
+
+# Drop rows where target_t_plus_3 is NaN 
+df = df.dropna(subset=['target_t_plus_3'])
+
+# 4. Feature Selection
+drop_cols = ['region_name', 'pixel_id', 'date', 'target_t_plus_3']
+features = [cols for cols in df.columns if cols not in drop_cols]
+
+X = df[features]
+y = df['target_t_plus_3']
+
+# Chronological Train-Test Split (80% Train, 20% Test)
+split_idx = int(len(df) * 0.8)
+X_train, X_test = X.iloc[:split_idx], X.iloc[split_idx:]
+y_train, y_test = y.iloc[:split_idx], y.iloc[split_idx:]
+
+# 5. Imputation and Scaling Pipeline
+imputer = SimpleImputer(strategy='median')
+scaler = StandardScaler()
+
+X_train_imputed = imputer.fit_transform(X_train)
+X_test_imputed = imputer.transform(X_test)
+
+X_train_scaled = scaler.fit_transform(X_train_imputed)
+X_test_scaled = scaler.transform(X_test_imputed)
+
+# Keep dataframe structure for feature importance tracking
+X_train_df = pd.DataFrame(X_train_scaled, columns=features)
+X_test_df  = pd.DataFrame(X_test_scaled, columns=features)
+
+# 6. Define Hyperparameter Tuning Grids and Base Models
+base_models = {
+    "Lasso": Lasso(random_state=42),
+    "ElasticNet": ElasticNet(random_state=42),
+    "RandomForest": RandomForestRegressor(random_state=42, n_jobs=-1),
+    "LightGBM": lgb.LGBMRegressor(force_col_wise=True, random_state=42, n_jobs=-1, verbose=-1),
+    "XGBoost": xgb.XGBRegressor(random_state=42, n_jobs=-1),
+    "ANN": MLPRegressor(max_iter=300, random_state=42)
+}
+
+param_grids = {
+    "Lasso": {"alpha": [0.0001, 0.001, 0.01, 0.1, 1.0]},
+    "ElasticNet": {"alpha": [0.0001, 0.001, 0.01, 0.1, 1.0], "l1_ratio": [0.1, 0.3, 0.5, 0.7, 0.9]},
+    "RandomForest": {"n_estimators": [50, 100], "max_depth": [10, 20, 30, None], "min_samples_split": [2, 5, 10]},
+    "LightGBM": {"n_estimators": [100, 200, 300], "learning_rate": [0.01, 0.05, 0.1], "num_leaves": [20, 31, 40], "max_depth": [-1, 10, 20]},
+    "XGBoost": {"n_estimators": [100, 200, 300], "learning_rate": [0.01, 0.05, 0.1], "max_depth": [3, 5, 7], "subsample": [0.8, 1.0]},
+    "ANN": {"hidden_layer_sizes": [(64, 32), (128, 64), (100,)], "alpha": [0.0001, 0.001, 0.01], "learning_rate_init": [0.001, 0.01]}
+}
+
+results = {}
+best_models = {}
+
+# 7. Train, Predict, and Plot Actual vs Predict with Hyperparameter Tuning
+cv = KFold(n_splits=3, shuffle=True, random_state=42)
+plt.figure(figsize=(18, 12)) 
+
+print("--- Starting Hyperparameter Tuning and Training ---")
+for i, (name, model) in enumerate(base_models.items(), 1):
+    print(f"Tuning and Training {name}...")
+    
+    n_iter = 5 if name not in ["RandomForest", "ANN"] else 3
+    
+    search = RandomizedSearchCV(
+        estimator=model,
+        param_distributions=param_grids[name],
+        n_iter=n_iter,
+        cv=cv,
+        scoring='neg_mean_squared_error',
+        random_state=42,
+        n_jobs=-1
+    )
+    
+    search.fit(X_train_df, y_train)
+    best_model = search.best_estimator_
+    best_models[name] = best_model
+    
+    y_pred = best_model.predict(X_test_df)
+  
+    r2 = r2_score(y_test, y_pred)
+    rmse = np.sqrt(mean_squared_error(y_test, y_pred))
+    mae = mean_absolute_error(y_test, y_pred)
+    results[name] = {'R2': r2, 'RMSE': rmse, 'MAE': mae}
+  
+    # Plotting Subplots
+    ax = plt.subplot(2, 3, i)
+    ax.scatter(y_test, y_pred, alpha=0.6, color='#28C4D9', edgecolor='#004B6E', s=50, linewidth=0.8)
+    min_val = min(y_test.min(), y_pred.min())
+    max_val = max(y_test.max(), y_pred.max())
+    ax.plot([min_val, max_val], [min_val, max_val], color='#FF4B4B', linestyle='--', linewidth=2.5)
+  
+    metrics_text = f"R² : {r2:.3f}\nRMSE : {rmse:.3f}\nMAE : {mae:.3f}"
+    box_props = dict(boxstyle='round,pad=0.5', facecolor='white', alpha=0.85, edgecolor='lightgray')
+    ax.text(0.05, 0.95, metrics_text, transform=ax.transAxes, fontsize=12,
+            verticalalignment='top', bbox=box_props, color='#333333', weight='bold')
+  
+    ax.set_title(f"{name} Performance", fontsize=15, weight='bold', pad=12)
+    ax.set_xlabel("Actual Displacement (t+3)", fontsize=12)
+    ax.set_ylabel("Predicted Displacement (t+3)", fontsize=12)
+    ax.grid(True, linestyle=':', alpha=0.7)
+
+plt.tight_layout()
+plt.savefig("Actual_vs_Predict_TunedParams.png", dpi=400, bbox_inches='tight')
+plt.show()
+
+results_df = pd.DataFrame(results).T
+print("\n--- Model Evaluation Summary (Tuned 3-Step Forward Models) ---")
+print(results_df.round(4))
+
+# -----------------------------------------------------------------------------
+# 7.5. Extract and Plot 4 Random Pixel Samples with Time Series Prediction & Uncertainty (95% CI)
+# -----------------------------------------------------------------------------
+best_model_name = max(results, key=lambda k: results[k]['R2'])
+print(f"\nOverall Best Model selected for time-series visualization: {best_model_name}")
+
+# Align metadata back to the test partition
+test_meta = df.iloc[split_idx:][['lat', 'lon', 'date']].copy()
+test_meta['actual'] = y_test.values
+test_meta['predicted'] = best_models[best_model_name].predict(X_test_df)
+
+# Uncertainty Analysis: Calculating 95% Confidence Intervals assuming normally distributed errors
+# Margin of Error = 1.96 * RMSE (Standard Error of the Estimate)
+best_rmse = results[best_model_name]['RMSE']
+margin_of_error = 1.96 * best_rmse
+test_meta['ci_lower'] = test_meta['predicted'] - margin_of_error
+test_meta['ci_upper'] = test_meta['predicted'] + margin_of_error
+
+print(f"Applying Uncertainty Analysis: 95% Confidence Interval established at ±{margin_of_error:.3f} mm")
+
+# Identify unique coordinates and retrieve 4 RANDOM pixels
+unique_pixels = test_meta[['lat', 'lon']].drop_duplicates()
+if len(unique_pixels) >= 4:
+    # Changed to random sampling for variety
+    selected_pixels = unique_pixels.sample(n=4, random_state=42).values
+else:
+    selected_pixels = unique_pixels.values
+
+fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+axes = axes.flatten()
+
+for idx, pixel in enumerate(selected_pixels):
+    lat_val, lon_val = pixel[0], pixel[1]
+    pixel_df = test_meta[(test_meta['lat'] == lat_val) & (test_meta['lon'] == lon_val)].sort_values(by='date')
+    
+    ax = axes[idx]
+    
+    # Uncertainty visualization: Shaded 95% CI Area
+    ax.fill_between(pixel_df['date'], pixel_df['ci_lower'], pixel_df['ci_upper'], 
+                    color='#FF4B4B', alpha=0.15, label='95% Confidence Interval')
+
+    # Plot actual vs predicted
+    ax.plot(pixel_df['date'], pixel_df['actual'], label='Actual (t+3)', color='#1F77B4', linewidth=2, marker='o', markersize=4)
+    ax.plot(pixel_df['date'], pixel_df['predicted'], label=f'Predicted ({best_model_name})', 
+            color='#FF4B4B', linestyle='--', linewidth=2, marker='x', markersize=4)
+    
+    ax.set_title(f"Random Pixel Time-Series: Lat {lat_val:.4f}, Lon {lon_val:.4f}", fontsize=13, weight='bold')
+    ax.set_xlabel("Date", fontsize=11)
+    ax.set_ylabel("Displacement (mm)", fontsize=11)
+    ax.grid(True, linestyle=':', alpha=0.7)
+    ax.legend(loc='best')
+    ax.tick_params(axis='x', rotation=30)
+
+# Delete subplots if fewer than 4 pixels are available in the test partition
+for empty_idx in range(len(selected_pixels), 4):
+    fig.delaxes(axes[empty_idx])
+
+plt.tight_layout()
+plt.savefig("Pixel_Time_Series_Predictions_With_CI.png", dpi=400, bbox_inches='tight')
+plt.show()
+
+# ---------------------------------------------------------
+# Feature Importance Sections (Helper Function for reusability)
+# ---------------------------------------------------------
+def plot_feature_importance(importance_values, feature_names, title, xlabel, filename):
+    df_imp = pd.DataFrame({'Feature': feature_names, 'Importance': importance_values})
+    df_imp = df_imp.sort_values(by='Importance', ascending=True)
+  
+    plt.figure(figsize=(12, 8))
+    bars = plt.barh(df_imp['Feature'], df_imp['Importance'], color='#3B7EA1', edgecolor='black', height=0.6)
+  
+    plt.xlabel(xlabel, fontsize=13, weight='bold')
+    plt.ylabel("Features", fontsize=13, weight='bold')
+    plt.title(title, fontsize=16, weight='bold', pad=15)
+    plt.grid(axis='x', linestyle='--', alpha=0.6)
+  
+    max_val = df_imp['Importance'].max()
+    for bar in bars:
+        width = bar.get_width()
+        plt.text(width + (max_val * 0.01), 
+                 bar.get_y() + bar.get_height() / 2,
+                 f'{width:.4f}',
+                 va='center', ha='left', fontsize=11, color='black', weight='bold')
+               
+    plt.xlim(0, max_val * 1.15)
+    plt.tight_layout()
+    plt.savefig(filename, dpi=400, bbox_inches='tight')
+    plt.show()
+
+# 8. SHAP Feature Importance (LightGBM)
+print("\nCalculating SHAP values for LightGBM model...")
+lgbm_best = best_models["LightGBM"]
+explainer = shap.TreeExplainer(lgbm_best)
+shap_values = explainer.shap_values(X_test_df)
+
+# SHAP beeswarm summary plot
+plt.figure(figsize=(10, 8))
+shap.summary_plot(shap_values, X_test_df, feature_names=features, show=False)
+plt.title("SHAP Summary Plot (Beeswarm)", fontsize=15, weight='bold')
+plt.tight_layout()
+plt.savefig("SHAP_Beeswarm.png", dpi=400, bbox_inches='tight')
+plt.close()
+
+# Calculate Mean SHAP and Print to Terminal (Requirement 2)
+mean_shap_values = np.abs(shap_values).mean(axis=0)
+shap_report_df = pd.DataFrame({'Feature': features, 'Mean_Abs_SHAP': mean_shap_values})
+shap_report_df = shap_report_df.sort_values(by='Mean_Abs_SHAP', ascending=False).reset_index(drop=True)
+
+print("\n" + "="*50)
+print(f"{'SHAP FEATURE IMPORTANCES (LightGBM)':^50}")
+print("="*50)
+print(shap_report_df.to_string(index=False))
+print("="*50)
+
+plot_feature_importance(mean_shap_values, features, 
+                        "SHAP Feature Importance (LightGBM)", 
+                        "Mean |SHAP Value|", 
+                        "SHAP_Bar_Plot_With_Values.png")
+
+# 9. Mutual Information Feature Importance
+print("\nCalculating Mutual Information Scores...")
+mi_scores = mutual_info_regression(X_train_df, y_train, random_state=42)
+
+# Calculate MI Scores and Print to Terminal (Requirement 2)
+mi_report_df = pd.DataFrame({'Feature': features, 'Mutual_Info_Score': mi_scores})
+mi_report_df = mi_report_df.sort_values(by='Mutual_Info_Score', ascending=False).reset_index(drop=True)
+
+print("\n" + "="*50)
+print(f"{'MUTUAL INFORMATION SCORES':^50}")
+print("="*50)
+print(mi_report_df.to_string(index=False))
+print("="*50)
+
+plot_feature_importance(mi_scores, features, 
+                        "Mutual Information Feature Importance", 
+                        "Mutual Information Score", 
+                        "MI_Feature_Importance.png")
+
+print("\nAll processes completed and plots saved successfully!")
